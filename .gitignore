@@ -1,0 +1,11 @@
+# Build artifacts
+*.so
+*.o
+*.d
+build/
+compile_commands.json
+
+# Local recordings / scratch files
+*.mp4
+*.mkv
+*.webm

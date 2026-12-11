@@ -1,0 +1,11 @@
+[repository]
+name = "hypr-invisishare"
+authors = ["Pras2005"]
+
+[invisishare]
+description = "True invisible exclusion for Hyprland's no_screen_share rule (no black privacy box)"
+authors = ["Pras2005"]
+output = "invisishare.so"
+build = [
+    "make all"
+]
