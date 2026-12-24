@@ -31,15 +31,17 @@
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/state/FadingOutState.hpp>
+#include <hyprland/src/desktop/state/LayerState.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/event/EventBus.hpp>
-#include <hyprland/src/helpers/Monitor.hpp>
-#include <hyprland/src/helpers/MonitorResources.hpp>
+#include <hyprland/src/output/Monitor.hpp>
+#include <hyprland/src/output/MonitorResources.hpp>
 #include <hyprland/src/helpers/cm/ColorManagement.hpp>
-#include <hyprland/src/helpers/math/Math.hpp>
 #include <hyprland/src/helpers/time/Time.hpp>
-#include <hyprland/src/managers/PointerManager.hpp>
-#include <hyprland/src/managers/input/InputManager.hpp>
+#include <hyprland/src/pointer/PointerManager.hpp>
+#include <hyprland/src/render/SceneResources.hpp>
 #include <hyprland/src/managers/screenshare/ScreenshareManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/ColorManagement.hpp>
@@ -57,20 +59,14 @@ namespace {
     constexpr auto PLUGIN_NAME    = "invisishare";
     constexpr auto PLUGIN_DESC    = "True invisible exclusion for Hyprland's no_screen_share rule (no black privacy box)";
     constexpr auto PLUGIN_AUTHOR  = "Pras2005";
-    constexpr auto PLUGIN_VERSION = "1.0.0";
+    constexpr auto PLUGIN_VERSION = "1.1.0";
 
-    using OnOutputCommitFn     = void (*)(Screenshare::CScreenshareManager*, PHLMONITOR);
-    using FrameRenderMonitorFn = void (*)(Screenshare::CScreenshareFrame*);
+    using OnOutputCommitFn     = void (*)(Screenshare::CScreenshareManager*, PHLMONITOR, bool);
+    using FrameRenderMonitorFn = void (*)(Screenshare::CScreenshareFrame*, Render::CRenderContext&);
 
     struct SCleanFramebuffer {
-        SP<Render::IFramebuffer> fb;
-        DRMFormat                format = DRM_FORMAT_INVALID;
-    };
-
-    struct SSavedLayerSlot {
-        size_t   layerIdx = 0;
-        size_t   elemIdx  = 0;
-        PHLLSREF ref;
+        SP<Render::IFramebuffer>    fb;
+        SP<Render::CSceneResources> resources;
     };
 
     struct SPluginState {
@@ -123,24 +119,18 @@ namespace {
         if (!mon || !g_pCompositor || !g_pHyprRenderer)
             return false;
 
-        for (const auto& window : g_pCompositor->m_windows) {
-            if (!isWindowProtected(window))
-                continue;
-            if (window->isHidden() && !window->m_fadingOut)
-                continue;
-            if (window->m_fadingOut) {
-                if (window->m_monitor == mon)
-                    return true;
-                continue;
-            }
-            if (g_pHyprRenderer->shouldRenderWindow(window, mon))
+        for (const auto& window : Desktop::windowState()->windows()) {
+            if (isWindowProtected(window) && !window->isHidden() && g_pHyprRenderer->shouldRenderWindow(window, mon))
                 return true;
         }
 
-        for (const auto& layer : g_pCompositor->m_layers) {
-            if (!isLayerProtected(layer) || layer->m_monitor != mon)
-                continue;
-            if (layer->visible() || layer->m_fadingOut)
+        for (const auto& layer : Desktop::layerState()->layers()) {
+            if (isLayerProtected(layer) && layer->m_monitor == mon && layer->mapped() && layer->alphaNonZero())
+                return true;
+        }
+
+        for (const auto& fadeout : Desktop::fadingOutState()->fadeouts()) {
+            if (fadeout && fadeout->monitor() == mon && fadeout->source().noScreenShare)
                 return true;
         }
 
@@ -159,13 +149,17 @@ namespace {
         if (!entry.fb)
             return nullptr;
 
-        if (!entry.fb->isAllocated() || entry.fb->m_size != mon->m_pixelSize || entry.format != format) {
-            entry.fb->alloc(mon->m_pixelSize.x, mon->m_pixelSize.y, format);
-            entry.format = format;
+        if (!entry.fb->isAllocated() || entry.fb->m_size != mon->m_pixelSize || entry.fb->m_drmFormat != format) {
+            if (!entry.fb->alloc(mon->m_pixelSize.x, mon->m_pixelSize.y, format))
+                return nullptr;
         }
 
-        if (!entry.fb->isAllocated())
-            return nullptr;
+        if (!entry.resources) {
+            auto blur = g_pHyprRenderer->createFB(std::format("InvisiShare blur {}", mon->m_name));
+            if (!blur)
+                return nullptr;
+            entry.resources = makeShared<Render::CSceneResources>(blur);
+        }
 
         const auto desc = (mon->resources() && mon->resources()->m_imageDescription) ? mon->resources()->m_imageDescription :
                                                                                         NColorManagement::DEFAULT_SRGB_IMAGE_DESCRIPTION;
@@ -185,54 +179,20 @@ namespace {
             return false;
 
         CRegion fullDamage = {0.0, 0.0, mon->m_transformedSize.x, mon->m_transformedSize.y};
-        if (!g_pHyprRenderer->beginRender(mon, fullDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb, false))
+        const Render::SRenderOptions options{.sceneResources = g_state.cleanFBs.at(mon->m_id).resources};
+        if (!g_pHyprRenderer->beginRender(mon, fullDamage, Render::RENDER_MODE_FULL_FAKE, nullptr, fb, false, options))
             return false;
 
-        // Temporarily mask protected windows and layer surfaces during this synchronous
-        // offscreen render pass. This avoids hooking renderWindow/renderLayer globally,
-        // keeping normal compositor frames at zero overhead.
-        std::vector<std::pair<PHLWINDOW, bool>> savedWindowHidden;
-        for (const auto& window : g_pCompositor->m_windows) {
-            if (isWindowProtected(window) && !window->m_hidden) {
-                savedWindowHidden.emplace_back(window, window->m_hidden);
-                window->m_hidden = true;
-            }
-        }
-
-        std::vector<SSavedLayerSlot> savedLayerSlots;
-        for (size_t li = 0; li < mon->m_layerSurfaceLayers.size(); ++li) {
-            auto& layerVec = mon->m_layerSurfaceLayers[li];
-            for (size_t ei = 0; ei < layerVec.size(); ++ei) {
-                if (isLayerProtected(layerVec[ei].lock())) {
-                    savedLayerSlots.push_back({li, ei, layerVec[ei]});
-                    layerVec[ei].reset();
-                }
-            }
-        }
-
-        const bool oldBlockFeedback              = g_pHyprRenderer->m_bBlockSurfaceFeedback;
-        g_pHyprRenderer->m_bBlockSurfaceFeedback = true;
-
-        CScopeGuard restoreGuard([&]() {
-            for (const auto& [window, wasHidden] : savedWindowHidden) {
-                if (window)
-                    window->m_hidden = wasHidden;
-            }
-            for (const auto& slot : savedLayerSlots) {
-                if (slot.layerIdx < mon->m_layerSurfaceLayers.size() && slot.elemIdx < mon->m_layerSurfaceLayers[slot.layerIdx].size())
-                    mon->m_layerSurfaceLayers[slot.layerIdx][slot.elemIdx] = slot.ref;
-            }
-            if (g_pHyprRenderer)
-                g_pHyprRenderer->m_bBlockSurfaceFeedback = oldBlockFeedback;
-        });
-
-        g_pHyprRenderer->m_renderData.blockScreenShader = true;
+        auto& ctx = g_pHyprRenderer->context();
+        ctx.m_renderingCapture       = true;
+        ctx.m_blockSurfaceFeedback   = true;
+        ctx.m_data.blockScreenShader = true;
 
         const auto now       = Time::steadyNow();
         const CBox renderBox = {0.0, 0.0, mon->m_pixelSize.x, mon->m_pixelSize.y};
 
-        g_pHyprRenderer->renderWorkspace(mon, mon->m_activeWorkspace, now, renderBox);
-        g_pHyprRenderer->renderLockscreen(mon, now, renderBox);
+        g_pHyprRenderer->renderWorkspace(ctx, mon, mon->m_activeWorkspace, now, renderBox);
+        g_pHyprRenderer->renderLockscreen(ctx, mon, now, renderBox);
         g_pHyprRenderer->endRender();
 
         return fb->getTexture() != nullptr;
@@ -240,12 +200,12 @@ namespace {
 
     // ── Screenshare Pipeline Hooks ───────────────────────────────────────────
 
-    void callOriginalOnOutputCommit(Screenshare::CScreenshareManager* self, PHLMONITOR monitor) {
-        reinterpret_cast<OnOutputCommitFn>(g_state.onOutputCommitHook->m_original)(self, monitor);
+    void callOriginalOnOutputCommit(Screenshare::CScreenshareManager* self, PHLMONITOR monitor, bool copyFBPrepared) {
+        reinterpret_cast<OnOutputCommitFn>(g_state.onOutputCommitHook->m_original)(self, monitor, copyFBPrepared);
     }
 
-    void callOriginalFrameRenderMonitor(Screenshare::CScreenshareFrame* self) {
-        reinterpret_cast<FrameRenderMonitorFn>(g_state.frameRenderMonitorHook->m_original)(self);
+    void callOriginalFrameRenderMonitor(Screenshare::CScreenshareFrame* self, Render::CRenderContext& ctx) {
+        reinterpret_cast<FrameRenderMonitorFn>(g_state.frameRenderMonitorHook->m_original)(self, ctx);
     }
 
     SP<Render::ITexture> resolveCleanTexture(Screenshare::CScreenshareFrame* self) {
@@ -266,54 +226,49 @@ namespace {
         return it->second.fb->getTexture();
     }
 
-    void hkOnOutputCommit(Screenshare::CScreenshareManager* self, PHLMONITOR monitor) {
+    void hkOnOutputCommit(Screenshare::CScreenshareManager* self, PHLMONITOR monitor, bool copyFBPrepared) {
         CScopeGuard clearReady([]() { g_state.cleanReadyMonitor.reset(); });
 
-        if (isPluginEnabled() && monitor && hasPendingMonitorOrRegionFrame(self, monitor) && hasProtectedContentOnMonitor(monitor)) {
-            if (renderCleanMonitorFB(monitor))
-                g_state.cleanReadyMonitor = monitor;
-        }
+        if (copyFBPrepared && isPluginEnabled() && monitor && g_pHyprRenderer && !g_pHyprRenderer->context().active() &&
+            hasPendingMonitorOrRegionFrame(self, monitor) && hasProtectedContentOnMonitor(monitor) && renderCleanMonitorFB(monitor))
+            g_state.cleanReadyMonitor = monitor;
 
-        callOriginalOnOutputCommit(self, monitor);
+        callOriginalOnOutputCommit(self, monitor, copyFBPrepared);
     }
 
-    void hkFrameRenderMonitor(Screenshare::CScreenshareFrame* self) {
+    void hkFrameRenderMonitor(Screenshare::CScreenshareFrame* self, Render::CRenderContext& ctx) {
         const auto texture = resolveCleanTexture(self);
         if (!texture) {
-            callOriginalFrameRenderMonitor(self);
+            callOriginalFrameRenderMonitor(self, ctx);
             return;
         }
 
         const auto monitor   = self->m_session->monitor();
         const bool isCMAware = PROTO::colorManagement && PROTO::colorManagement->isClientCMAware(self->m_session->m_client);
 
-        g_pHyprRenderer->m_renderData.transformDamage = false;
-        g_pHyprRenderer->m_renderData.noSimplify      = true;
+        g_pHyprRenderer->setProjectionType(ctx, Render::RPT_EXPORT);
+        ctx.m_data.transformDamage = false;
+        ctx.m_data.noSimplify      = true;
+        g_pHyprRenderer->setViewport(0, 0, self->m_bufferSize.x, self->m_bufferSize.y);
 
-        CBox monBox = CBox{{}, monitor->m_pixelSize}
-                          .transform(Math::wlTransformToHyprutils(Math::invertTransform(monitor->m_transform)), monitor->m_pixelSize.x,
-                                     monitor->m_pixelSize.y)
-                          .translate(-self->m_session->m_captureBox.pos());
+        const CBox monBox = CBox{{}, monitor->m_transformedSize}.translate(-self->m_session->m_captureBox.pos());
+        const bool oldRenderModifEnabled = std::exchange(ctx.m_data.renderModif.enabled, false);
 
-        const bool oldRenderModifEnabled                  = g_pHyprRenderer->m_renderData.renderModif.enabled;
-        g_pHyprRenderer->m_renderData.renderModif.enabled = false;
-
-        g_pHyprRenderer->startRenderPass();
-        g_pHyprRenderer->draw(
+        g_pHyprRenderer->startRenderPass(ctx);
+        g_pHyprRenderer->draw(ctx,
             CTexPassElement::SRenderData{
                 .tex          = texture,
                 .box          = monBox,
-                .flipEndFrame = true,
                 .cmBackToSRGB = !isCMAware,
             },
             {0, 0, monitor->m_pixelSize.x, monitor->m_pixelSize.y});
 
-        g_pHyprRenderer->m_renderData.renderModif.enabled = oldRenderModifEnabled;
+        ctx.m_data.renderModif.enabled = oldRenderModifEnabled;
 
         if (self->m_overlayCursor) {
             CRegion  fakeDamage = {0, 0, INT16_MAX, INT16_MAX};
-            Vector2D cursorPos  = g_pInputManager->getMouseCoordsInternal() - monitor->m_position - self->m_session->m_captureBox.pos() / monitor->m_scale;
-            g_pPointerManager->renderSoftwareCursorsFor(monitor, Time::steadyNow(), fakeDamage, cursorPos, true);
+            Vector2D cursorPos  = Pointer::mgr()->untransformedPosition() - monitor->m_position - self->m_session->m_captureBox.pos() / monitor->m_scale;
+            Pointer::mgr()->renderSoftwareCursorsFor(ctx, monitor, Time::steadyNow(), fakeDamage, cursorPos, true);
         }
     }
 
@@ -394,7 +349,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(g_state.handle, g_state.enabledConfig);
 
     void* pOnOutputCommit     = findSymbol("onOutputCommit", "CScreenshareManager::onOutputCommit(");
-    void* pFrameRenderMonitor = findSymbol("renderMonitor", "CScreenshareFrame::renderMonitor()");
+    void* pFrameRenderMonitor = findSymbol("renderMonitor", "CScreenshareFrame::renderMonitor(Render::CRenderContext&)");
 
     if (!pOnOutputCommit || !pFrameRenderMonitor) {
         throw std::runtime_error(std::format("[{}] Failed to resolve required Hyprland symbols (commit={}, frameMon={})",

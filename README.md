@@ -27,8 +27,8 @@ Normally, Hyprland captures the already-composited monitor mirror texture and pa
 
 `hypr-invisishare` hooks two functions in Hyprland's screenshare pipeline (`CScreenshareManager::onOutputCommit` and `CScreenshareFrame::renderMonitor`):
 
-1. **Zero overhead on normal frames:** If no monitor/region screenshare frame is pending, or no `no_screen_share` window/layer is visible on the captured monitor, Hyprland's native fast path runs untouched.
-2. **Synchronous clean offscreen pass:** When protected content *is* present on a captured monitor, the plugin allocates/reuses a per-monitor offscreen framebuffer (matching monitor pixel size, 8-bit/10-bit DRM format, and color-management profile), temporarily masks protected windows and layer surfaces with an RAII guard, and renders a clean workspace pass.
+1. **Native fast path:** If no monitor/region screenshare frame is pending, or no `no_screen_share` window/layer is visible on the captured monitor, Hyprland's native fast path runs untouched.
+2. **Offscreen capture:** The plugin renders the workspace into a per-monitor framebuffer with isolated blur resources. Hyprland's capture context excludes protected windows, layers, and fadeouts without changing their local visibility.
 3. **Seamless frame handoff:** `CScreenshareFrame::renderMonitor` draws the clean texture directly into the screenshare frame while preserving monitor transforms, region crop offsets, software cursor overlay, and color-management/sRGB conversion.
 4. **Safe window-capture behavior:** Direct single-window capture (`SHARE_WINDOW`) is left untouched and continues to enforce Hyprland's native deny behavior.
 
@@ -62,7 +62,15 @@ make load
 hyprctl plugin load ~/.config/hypr/plugins/hypr-invisishare/invisishare.so
 ```
 
-Auto-load on startup by adding this line to your `hyprland.conf`:
+Auto-load on startup in `hyprland.lua`:
+
+```lua
+hl.on("hyprland.start", function()
+    hl.exec_cmd("hyprctl plugin load $HOME/.config/hypr/plugins/hypr-invisishare/invisishare.so")
+end)
+```
+
+Or, with a legacy `hyprland.conf`:
 
 ```ini
 exec-once = hyprctl plugin load $HOME/.config/hypr/plugins/hypr-invisishare/invisishare.so
@@ -74,7 +82,14 @@ exec-once = hyprctl plugin load $HOME/.config/hypr/plugins/hypr-invisishare/invi
 
 ### 1. Mark windows or layers with `no_screen_share`
 
-`hypr-invisishare` uses Hyprland's native `no_screen_share` rules — no custom rule syntax required:
+In `hyprland.lua`, use Hyprland's native rules:
+
+```lua
+hl.window_rule({ match = { class = "^Bitwarden$" }, no_screen_share = true })
+hl.layer_rule({ match = { namespace = "^notifications$" }, no_screen_share = true })
+```
+
+Legacy `hyprland.conf` examples:
 
 ```ini
 # Hide password managers, chat apps, or notes from screen shares & screenshots
@@ -87,7 +102,7 @@ layerrule = no_screen_share on, match:namespace ^(notifications)$
 layerrule = no_screen_share on, match:namespace ^(swaync-notification-window)$
 ```
 
-Toggle protection on the currently focused window on the fly:
+With the legacy dispatcher syntax, toggle protection on the focused window:
 
 ```bash
 hyprctl dispatch setprop active no_screen_share toggle
@@ -95,7 +110,7 @@ hyprctl dispatch setprop active no_screen_share toggle
 
 ### 2. Enable / disable the plugin at runtime
 
-Switch between invisible exclusion (`true`, default) and Hyprland's native black privacy box (`false`) without unloading the plugin:
+The plugin defaults to invisible exclusion (`true`). Set `enabled` to `false` to restore Hyprland's black privacy box. With the legacy configuration syntax:
 
 ```ini
 plugin {
@@ -124,7 +139,9 @@ hyprctl keyword plugin:invisishare:enabled true   # invisible exclusion
 
 ## Compatibility & Notes
 
-- **Hyprland version:** Built and tested against Hyprland **0.55.4**. Because Hyprland plugins must match the running compositor ABI, rebuild (`make reload` or `hyprpm update`) after upgrading Hyprland.
+- **Compatibility:** Version 1.1.0 targets **Hyprland 0.57.2** and uses the 0.57 renderer API. For Hyprland 0.55.4, use the original 1.0.0 revision (`b8b2dc1`).
+- **Testing:** Verified full-monitor and region screenshots with `grim` and monitor capture with OBS Studio on Hyprland 0.57.2.
+- **Upgrades:** Plugins must match the running compositor ABI. After upgrading Hyprland, run `hyprpm update` or refresh the development headers and run `make -B reload` for a manual build.
 - **Plugin conflicts:** Hooks `CScreenshareManager::onOutputCommit` and `CScreenshareFrame::renderMonitor`; another plugin hooking those same functions will conflict.
 - **Mirrored monitors:** Mirrored outputs fall back to Hyprland's default screenshare path.
 
